@@ -18,7 +18,7 @@ class Espcn(nn.Module):
     """ESPCN-class 2x upscaler on integer colour codes, the Mirage S shape (pad, 2 clipped convs, conv, shuffle,
     round, clamp to per-channel levels)."""
 
-    def __init__(self, c1=8, c2=16, k3=1, hi=(3.0, 2.0), seed=0):
+    def __init__(self, c1=8, c2=16, k3=1, hi=(3.0, 2.0), seed=0, pad_mode="constant"):
         super().__init__()
         g = torch.Generator().manual_seed(seed)
         self.c = nn.ModuleList([nn.Conv2d(3, c1, 3), nn.Conv2d(c1, c2, 3), nn.Conv2d(c2, 12, k3)])
@@ -29,10 +29,11 @@ class Espcn(nn.Module):
             self.c[2].bias.add_(torch.tensor(LEVELS).repeat_interleave(4) / 2)
         self.hi = hi
         self.pad = 2 + k3 // 2
+        self.pad_mode = pad_mode
         self.register_buffer("lv", torch.tensor(LEVELS).view(1, 3, 1, 1))
 
     def forward(self, x):
-        x = F.pad(x, (self.pad,) * 4)
+        x = F.pad(x, (self.pad,) * 4, mode=self.pad_mode)
         x = F.hardtanh(self.c[0](x), 0.0, self.hi[0])
         x = torch.clamp(self.c[1](x), 0.0, self.hi[1])
         y = torch.round(F.pixel_shuffle(self.c[2](x), 2))
@@ -53,14 +54,15 @@ def test_capture_structure():
     assert "conv2 16->12 k3 act=none" in net.text()
 
 
-@pytest.mark.parametrize("k3", [1, 3])
-def test_int_reference_tracks_float(k3):
+@pytest.mark.parametrize("k3, pad_mode", [(1, "constant"), (3, "constant"), (3, "replicate")])
+def test_int_reference_tracks_float(k3, pad_mode):
     """Integer reference vs the float module on integer inputs: quantization error only (int8 weights,
     255-step activations), so nearly every output code is within one level."""
-    m = Espcn(k3=k3).double()
+    m = Espcn(k3=k3, pad_mode=pad_mode).double()
     x = codes(20, 24)
     want = m(torch.from_numpy(x).permute(2, 0, 1)[None].double())[0].permute(1, 2, 0).detach().numpy()
     q = quantize_convnet(capture_convnet(m, (torch.zeros(1, 3, 8, 8, dtype=torch.float64),)))
+    assert q.pad_mode == pad_mode
     got = run_int(q, x)
     assert got.shape == want.shape == (40, 48, 3)
     d = np.abs(got - want)

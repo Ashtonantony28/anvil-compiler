@@ -6,11 +6,11 @@ NanoXL array). It shares the torch.export entry point and the ``UnsupportedOpErr
 
 Accepted graph (``capture_convnet``), batch-first NCHW, read from the outputs back to the input:
 
-    x --pad(p, value 0)?--> [conv2d --clip(0, hi)]* --> conv2d --pixel_shuffle(r)? --> round? --> clamp(0)?
+    x --pad(p, zeros or replicate)?--> [conv2d --clip(0, hi)]* --> conv2d --pixel_shuffle(r)? --> round? --> clamp(0)?
       --> minimum(const per channel)?
 
-* conv2d: stride 1, no padding, dilation 1, groups 1, with bias. The frame is padded once up front, so every
-  conv is a *valid* conv and a tile with a halo computes exactly what the whole frame computes.
+* conv2d: stride 1, no padding, dilation 1, groups 1, with bias. The frame is padded once up front (zeros or
+  edge replicate), so every conv is a *valid* conv and a tile with a halo computes exactly what the whole frame computes.
 * clip(0, hi): ``relu`` (no upper bound) is rejected: an int8 activation needs a range. ``hardtanh(0, hi)``,
   ``clamp(0, hi)`` or ``relu6`` scaled by the module (hi = 6) are accepted. The clip range fixes the
   activation step: step = hi / 255, int8 code q = a / step - 128 (zero point -128, so the requant clamp at
@@ -56,14 +56,15 @@ class ConvLayer:
 @dataclass
 class ConvNet:
     layers: list
-    pad: int = 0                  # zero pad on every side of the input, before the first conv
+    pad: int = 0                  # pad on every side of the input, before the first conv
+    pad_mode: str = "constant"    # "constant" (zeros) or "replicate" (edge pixels)
     shuffle: int = 1              # pixel_shuffle factor after the last conv (1 = none)
     rounded: bool = False         # output rounded to integers (unit 1)
     out_hi: tuple | None = None   # per-output-channel upper clamp (after shuffle); None = no clamp
     out_lo: float | None = None
 
     def text(self) -> str:
-        s = [f"convnet pad={self.pad} shuffle={self.shuffle} rounded={self.rounded} "
+        s = [f"convnet pad={self.pad} ({self.pad_mode}) shuffle={self.shuffle} rounded={self.rounded} "
              f"out=[{self.out_lo}, {self.out_hi}]"]
         for i, l in enumerate(self.layers):
             co, ci, k, _ = l.weight.shape
@@ -86,6 +87,7 @@ class QLayer:
 class QConvNet:
     layers: list
     pad: int
+    pad_mode: str
     shuffle: int
     out_lo: int | None
     out_hi: tuple | None
@@ -103,7 +105,7 @@ def _conv_ops():
 
     a = torch.ops.aten
     return {
-        "pad": {a.pad.default, a.constant_pad_nd.default},
+        "pad": {a.pad.default, a.constant_pad_nd.default, a.replication_pad2d.default},
         "conv": {a.conv2d.default, a.convolution.default},
         "clip": {a.hardtanh.default, a.clamp.default, a.relu.default},
         "shuffle": {a.pixel_shuffle.default},
@@ -200,11 +202,18 @@ def capture_convnet(module, example_inputs) -> ConvNet:
             if layers == [] or net.pad:
                 raise UnsupportedOpError("pad is only allowed once, on the input")
             p = list(n.args[1])
-            mode = n.args[2] if len(n.args) > 2 else "constant"
-            val = n.args[3] if len(n.args) > 3 else (n.kwargs.get("value") or 0.0)
-            if len(set(p)) != 1 or len(p) != 4 or mode != "constant" or float(val or 0.0) != 0.0:
-                raise UnsupportedOpError(f"pad must be a symmetric zero pad on H and W, got {p} {mode} {val}")
-            net.pad = int(p[0])
+            if n.target == torch.ops.aten.constant_pad_nd.default:
+                mode, val = "constant", (n.args[2] if len(n.args) > 2 else 0.0)
+            elif n.target == torch.ops.aten.replication_pad2d.default:
+                mode, val = "replicate", None
+            else:
+                mode = n.args[2] if len(n.args) > 2 else "constant"
+                val = n.args[3] if len(n.args) > 3 else (n.kwargs.get("value") or 0.0)
+            if len(set(p)) != 1 or len(p) != 4 or mode not in ("constant", "replicate") \
+                    or (mode == "constant" and float(val or 0.0) != 0.0):
+                raise UnsupportedOpError(f"pad must be a symmetric zero or replicate pad on H and W, "
+                                         f"got {p} {mode} {val}")
+            net.pad, net.pad_mode = int(p[0]), mode
             n = n.args[0]
         elif n.op == "placeholder" and n.name not in consts:
             break
@@ -273,7 +282,7 @@ def quantize_convnet(net: ConvNet, in_step=1.0) -> QConvNet:
         prev_step = out_step
     lo = None if net.out_lo is None else int(net.out_lo)
     hi = None if net.out_hi is None else tuple(int(v) for v in net.out_hi)
-    return QConvNet(q, net.pad, net.shuffle, lo, hi, in_step)
+    return QConvNet(q, net.pad, net.pad_mode, net.shuffle, lo, hi, in_step)
 
 
 # ------------------------------------------------------------------------------------- integer reference
@@ -312,7 +321,8 @@ def _conv_valid(x, w):
 
 def run_int(q: QConvNet, codes):
     """Integer reference: codes int [H, W, ci] -> output codes int64 [r*H', r*W', co / r^2]."""
-    x = np.pad(np.asarray(codes, np.int64), ((q.pad, q.pad), (q.pad, q.pad), (0, 0)))
+    x = np.pad(np.asarray(codes, np.int64), ((q.pad, q.pad), (q.pad, q.pad), (0, 0)),
+               mode="edge" if q.pad_mode == "replicate" else "constant")
     for l in q.layers:
         x = requant(_conv_valid(x, l.w), l.mult, l.shift, l.bias)   # raw codes; the next bias holds the +128
     r = q.shuffle

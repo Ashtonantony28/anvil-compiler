@@ -68,7 +68,7 @@ res = vortexv.compile(module, consts).run({"x": x})       # res.outputs, res.val
 
 ## Conv-net frontend (NanoXL / Mirage S)
 
-`anvil.frontend.convnet` captures small sub-pixel CNNs (ESPCN class) with `torch.export`: a zero pad, valid
+`anvil.frontend.convnet` captures small sub-pixel CNNs (ESPCN class) with `torch.export`: a zero or edge-replicate pad, valid
 `conv2d` layers with `hardtanh(0, hi)` activations, a last conv, `pixel_shuffle`, round and a per-channel output
 clamp. Anything else raises `UnsupportedOpError`. `quantize_convnet` turns it into per-channel int8 weights,
 int32 biases with the int8 zero points folded in, and NanoXL C2 requant pairs; `run_int` is its integer
