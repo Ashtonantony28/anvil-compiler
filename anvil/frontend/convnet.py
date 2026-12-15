@@ -266,11 +266,13 @@ def quantize_convnet(net: ConvNet, in_step=1.0) -> QConvNet:
         w = l.weight.astype(np.float64)
         if i == 0:
             w = w * in_step.reshape(1, -1, 1, 1)
-        sw = np.maximum(np.abs(w).max(axis=(1, 2, 3)), 1e-12) / 127.0
-        wq = np.clip(np.round(w / sw[:, None, None, None]), -127, 127)
-        scale_acc = sw * (1.0 if i == 0 else prev_step)
-        zsum = 0.0 if i == 0 else 128.0 * wq.sum(axis=(1, 2, 3))
+        step_in = 1.0 if i == 0 else prev_step
         out_step = 1.0 if last else l.clip_hi / 255.0
+        # the floor keeps M >= 2^-30 (shift <= 30) for near-zero channels
+        sw = np.maximum(np.abs(w).max(axis=(1, 2, 3)) / 127.0, out_step / step_in * 2.0 ** -30)
+        wq = np.clip(np.round(w / sw[:, None, None, None]), -127, 127)
+        scale_acc = sw * step_in
+        zsum = 0.0 if i == 0 else 128.0 * wq.sum(axis=(1, 2, 3))
         M = scale_acc / out_step
         zp = 0 if last else -128
         bias = zsum + np.round(l.bias / scale_acc) + (np.round(zp / M) if zp else 0.0)
