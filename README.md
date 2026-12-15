@@ -66,6 +66,22 @@ from anvil import vortexv
 res = vortexv.compile(module, consts).run({"x": x})       # res.outputs, res.values, res.instret
 ```
 
+## Conv-net frontend (NanoXL / Mirage S)
+
+`anvil.frontend.convnet` captures small sub-pixel CNNs (ESPCN class) with `torch.export`: a zero or edge-replicate pad, valid
+`conv2d` layers with `hardtanh(0, hi)` activations, a last conv, `pixel_shuffle`, round and a per-channel output
+clamp. Anything else raises `UnsupportedOpError`. `quantize_convnet` turns it into per-channel int8 weights,
+int32 biases with the int8 zero points folded in, and NanoXL C2 requant pairs; `run_int` is its integer
+reference. Mirage S (the CX-1 2x upscaler) compiles its trained model through this path onto the NanoXL array.
+
+```python
+from anvil.frontend.convnet import capture_convnet, quantize_convnet, run_int
+q = quantize_convnet(capture_convnet(module, (x_example,)))     # in_step=1: the input holds integer codes
+y = run_int(q, codes)                                           # codes: int [H, W, C]
+```
+
+Verify: `PYTHONPATH=sim:. python3 -m pytest -q tests/frontend/test_convnet.py` (needs torch, not NANOGPT_DIR).
+
 ## Test
 
 ```bash
